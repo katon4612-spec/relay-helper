@@ -719,7 +719,7 @@ function drawTable(){
    <button class="sm" id="selexp" ${expG.length?"":"disabled"} title="整条线路的客户端都已过期">选中已过期（${expG.length}）</button>
    <button class="sm" id="selbad" ${badG.length?"":"disabled"} title="最近一次检测落地不通的线路（自动巡检或手动检测的结果）">选中落地不通（${badG.length}）</button>${nsel?`<button class="sm" id="selnone">取消选择</button>
    <button class="sm" id="bchk">批量检测</button><button class="sm" id="bren">批量续期</button><button class="sm" id="baddp">批量加协议</button><button class="sm" id="blim">批量限额</button><button class="sm" id="bdis">停用</button><button class="sm" id="ben">启用</button><button class="sm" id="bauto" title="落地不通时自动从落地库换同国家的落地">开自动换</button><button class="sm" id="bnoauto">关自动换</button>
-   <button class="sm" id="bport">批量换端口</button><button class="sm" id="blinks">导出链接</button><button class="sm danger" id="bdel">批量删除</button>`:""}`;
+   <button class="sm" id="bport">批量换端口</button><button class="sm" id="blinks">导出链接</button><button class="sm" id="bqrs" title="勾选的节点二维码打成一个压缩包下载，图片名 = 节点名">导出二维码</button><button class="sm danger" id="bdel">批量删除</button>`:""}`;
   const exps=g=>new Set(g.map(r=>r.expiry||0)).size>1;
   $("#tbl").innerHTML=`<table class="rt mt"><tr><th></th><th>节点名</th><th>入站</th><th>落地</th><th>到期</th><th>流量</th><th>设备</th><th>检测</th><th>操作</th></tr>
   ${gs.map(g=>{const n=g.length,m=g[0],on=g.every(r=>state.sel.has(r.tag));
@@ -756,7 +756,7 @@ function drawTable(){
     $("#bchk").onclick=()=>checkTags(firsts());$("#bren").onclick=()=>renewDlg([...state.sel]);$("#baddp").onclick=()=>addProtoDlg(firsts());$("#blim").onclick=()=>limitDlg(firsts());
     $("#bauto").onclick=()=>setAuto(firsts(),true);$("#bnoauto").onclick=()=>setAuto(firsts(),false);
     $("#bdis").onclick=()=>setEnable([...state.sel],false);$("#ben").onclick=()=>setEnable([...state.sel],true);
-    $("#blinks").onclick=()=>exportLinks([...state.sel]);$("#bport").onclick=()=>portDlg([...state.sel]);$("#bdel").onclick=()=>delTags([...state.sel])}
+    $("#blinks").onclick=()=>exportLinks([...state.sel]);$("#bqrs").onclick=()=>exportQrs([...state.sel]);$("#bport").onclick=()=>portDlg([...state.sel]);$("#bdel").onclick=()=>delTags([...state.sel])}
   document.querySelectorAll("[data-a]").forEach(b=>b.onclick=()=>{const t=b.dataset.t;({link:showLinks,chk:t=>checkTags([t]),rep:replaceDlg,fo:foDlg,cp:copyDlg,sub:subDlg,port:t=>portDlg([t]),addp:t=>addProtoDlg([t]),ren:t=>renewDlg([t]),lim:t=>limitDlg([t]),del:t=>delTags([t])})[b.dataset.a](t)});
 }
 const byTag=t=>state.relays.find(r=>r.tag===t);
@@ -786,6 +786,14 @@ async function exportLinks(tags){
     $("#ecp").onclick=()=>copy(txt);$("#ecl").onclick=closeModal;
     $("#edq").onclick=()=>downloadAllZip(l.links.map(x=>{const r=state.relays.find(r=>r.client_id===x.client_id);return {name:r?r.tag:"qr",svg:x.svg,port:r&&r.port,uri:x.uri}}),(state.q||"线路")+"_二维码");
   }catch(e){closeModal();toast(e.message)}
+}
+async function exportQrs(tags){
+  const ids=[...new Set(tags.map(t=>byTag(t)).filter(r=>r&&r.client_id).map(r=>r.client_id))];
+  if(!ids.length)return toast("勾选的线路里没有可导出的节点");
+  const b=$("#bqrs");if(b){b.disabled=true;b.innerHTML='<span class="spin"></span> 打包中'}
+  try{const l=await api("links",{client_ids:ids});
+    await downloadAllZip(l.links.map(x=>{const r=state.relays.find(r=>r.client_id===x.client_id);return {name:r?r.tag:"qr",svg:x.svg,port:r&&r.port,uri:x.uri}}),(state.q||"线路")+"_二维码")}
+  catch(e){toast(e.message)}finally{if(b&&b.isConnected){b.disabled=false;b.textContent="导出二维码"}}
 }
 function replaceDlg(tag){
   const r=byTag(tag);
