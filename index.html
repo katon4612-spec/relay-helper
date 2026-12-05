@@ -594,7 +594,8 @@ function renderBackup(){
   <li>把域名解析改到<b>新服务器</b>的 IP。</li>
   <li>新服务器装好 s-ui，再执行中转助手的安装命令。</li>
   <li>打开新服务器的中转助手，点「恢复备份」，选刚才下载的文件。</li>
-  <li>到云服务商安全组放行节点端口（和旧服务器一样）。</li></ol>
+  <li>到云服务商安全组放行节点端口（和旧服务器一样）。</li>
+  <li>恢复时选「连接密钥一起恢复」，这台被主控管理的话，主控那边<b>不用改密钥</b>，域名解析过来就自动连上。</li></ol>
   <p class="hint">恢复后 s-ui 的面板端口、路径、登录账号会变成旧服务器的。恢复前的状态会自动存一份在服务器 <span class="mono">/opt/relay-helper/before-restore.tar.gz</span>，恢复错了可以用它再恢复回去。</p></div>
   <div class="card"><h2>从旧网关迁移</h2>
   <p class="hint">把以前的「限时代理网关」（Docker + PostgreSQL 那套）的客户搬过来：<b>原端口、原账号密码 / UUID、原 Reality 密钥</b>，客户手里的 SOCKS5 / VLESS / Hysteria2 链接不用换。先在旧网关上运行导出命令得到 <span class="mono">/root/gateway-export.json</span>，停掉旧网关后在这里导入。</p>
@@ -631,12 +632,14 @@ function renderBackup(){
   $("#bfile").onchange=async()=>{
     const f=$("#bfile").files[0];if(!f)return;
     if(prompt(`用 ${f.name} 恢复？\n\n当前这台服务器上的所有节点、用户、路由、限额都会被备份里的内容替换，s-ui 会重启，所有线路断开几秒。\n\n确认请输入：恢复`)!=="恢复")return;
+    const keep=confirm("连「本机连接密钥」一起恢复成备份里的？\n\n换服务器（新机器顶替旧机器）选「确定」：主控那边不用改密钥，改好域名解析就能连上。\n只是把数据恢复到另一台独立使用的服务器，选「取消」。");
     const b=$("#brs");b.disabled=true;b.innerHTML='<span class="spin"></span> 正在恢复…';
     try{
-      const r=await fetch(`${BASE}api/restore_upload`,{method:"POST",body:f,credentials:"same-origin",headers:Object.assign({"Content-Type":"application/octet-stream"},state.srv!=="local"?{"X-RH-Server":state.srv}:{})});
+      const r=await fetch(`${BASE}api/restore_upload`,{method:"POST",body:f,credentials:"same-origin",headers:Object.assign({"Content-Type":"application/octet-stream","X-RH-Keep-Key":keep?"1":"0"},state.srv!=="local"?{"X-RH-Server":state.srv}:{})});
       let x;try{x=await r.json()}catch(e){throw new Error("恢复失败（HTTP "+r.status+"）")}
       if(!x.ok){if(x.login)location.reload();throw new Error(x.error)}
       let msg=`已恢复：${x.inbounds} 个节点、${x.clients} 个用户${x.from_host?`（来自 ${x.from_host}${x.backup_time?" "+x.backup_time:""}）`:""}，`+(x.core==="ok"?"s-ui 已正常运行。":"⚠ s-ui 内核未启动，请到 s-ui 面板查看。");
+      if(x.key_kept)msg+="\n\n连接密钥已恢复成备份里的：主控「服务器」页不用改，域名解析到这台后就会自动连上。";
       if(x.warnings&&x.warnings.length)msg+="\n\n注意：\n"+x.warnings.join("\n");
       alert(msg);
     }catch(e){toast(e.message,8000)}finally{if($("#brs")){b.disabled=false;b.textContent="恢复备份"}}

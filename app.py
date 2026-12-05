@@ -45,7 +45,7 @@ sys.path.insert(0, HERE)
 import qrencoder  # noqa: E402  (vendored, MIT)
 
 CONFIG_PATH = os.environ.get("RELAY_HELPER_CONFIG", os.path.join(HERE, "config.json"))
-VERSION = "1.23.2"
+VERSION = "1.24.0"
 
 DEFAULTS = {
     "listen": "0.0.0.0",
@@ -3829,7 +3829,9 @@ def make_backup(full=False, out=None):
                       f, ensure_ascii=False)
         st = os.path.join(td, "relay-helper-settings.json")
         with open(st, "w", encoding="utf-8") as f:
-            json.dump({k: CFG.get(k) for k in SETTING_KEYS}, f, ensure_ascii=False)
+            st_d = {k: CFG.get(k) for k in SETTING_KEYS}
+            st_d["api_token"] = CFG.get("api_token") or ""   # 换服务器时可以一起恢复，主控那边不用改密钥
+            json.dump(st_d, f, ensure_ascii=False)
         with tarfile.open(out, "w:gz") as tar:
             tar.add(snap, "s-ui.db")
             tar.add(meta, "backup-info.json")
@@ -3874,7 +3876,7 @@ def _sui_conn_from_db(dbpath):
     return up
 
 
-def restore_file(path):
+def restore_file(path, keep_key=False):
     import tarfile, tempfile
     with open(path, "rb") as f:
         head = f.read(16)
@@ -3999,10 +4001,16 @@ def restore_file(path):
                 with SRV_LOCK:
                     load_servers()
             up = _sui_conn_from_db(db)
+            key_restored = False
             if isinstance(settings, dict):
                 for k in SETTING_KEYS:
                     if k in settings and settings[k] not in (None, ""):
                         up[k] = settings[k]
+                if keep_key and settings.get("api_token"):
+                    key_restored = settings["api_token"] != CFG.get("api_token")
+                    up["api_token"] = settings["api_token"]
+            if keep_key and not (isinstance(settings, dict) and settings.get("api_token")):
+                warnings.append("这个备份是旧版本做的，里面没有连接密钥，密钥没变：请在主控「服务器」页编辑这台，填新的连接密钥")
             save_config(up)
             with LIM_LOCK:
                 load_limits()
@@ -4031,7 +4039,8 @@ def restore_file(path):
             except Exception as e:
                 warnings.append("恢复后连接 s-ui 失败：%s" % e)
     return {"core": core, "inbounds": n_in, "clients": n_cl, "from_host": info.get("host") or info.get("source") or "",
-            "backup_time": info.get("time", ""), "before": before, "warnings": warnings}
+            "backup_time": info.get("time", ""), "before": before, "warnings": warnings, "key_restored": key_restored,
+            "key_kept": bool(keep_key and isinstance(settings, dict) and settings.get("api_token"))}
 
 
 OPS.update({"set_limits": op_set_limits, "reset_traffic": op_reset_traffic, "kick": op_kick, "get_settings": op_get_settings, "save_settings": op_save_settings, "tg_test": op_tg_test, "failover_set": op_failover_set, "failover_switch": op_failover_switch, "failover_status": op_failover_status, "change_port": op_change_port, "change_domain": op_change_domain, "sub_get": op_sub_get, "ping": op_ping, "servers_list": op_servers_list,
@@ -5354,7 +5363,8 @@ class Handler(BaseHTTPRequestHandler):
                         left -= len(chunk)
                     tf.seek(0)
                     with _remote(sv, "api/restore_upload", data=tf, timeout=600,
-                                 headers={"Content-Type": "application/octet-stream", "Content-Length": str(n)}) as r:
+                                 headers={"Content-Type": "application/octet-stream", "Content-Length": str(n),
+                                          "X-RH-Keep-Key": self.headers.get("X-RH-Keep-Key") or ""}) as r:
                         return self._send(200, r.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
                 return self._send(200, {"ok": False, "error": "服务器返回 HTTP %s" % e.code})
@@ -5373,7 +5383,7 @@ class Handler(BaseHTTPRequestHandler):
             if left:
                 return self._send(400, {"ok": False, "error": "上传中断，请重试"})
             try:
-                res = restore_file(tmp)
+                res = restore_file(tmp, keep_key=self.headers.get("X-RH-Keep-Key") == "1")
                 res["ok"] = True
                 return self._send(200, res)
             except (SuiError, ValueError) as e:
