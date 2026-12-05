@@ -45,7 +45,7 @@ sys.path.insert(0, HERE)
 import qrencoder  # noqa: E402  (vendored, MIT)
 
 CONFIG_PATH = os.environ.get("RELAY_HELPER_CONFIG", os.path.join(HERE, "config.json"))
-VERSION = "1.24.0"
+VERSION = "1.24.1"
 
 DEFAULTS = {
     "listen": "0.0.0.0",
@@ -134,6 +134,17 @@ class Sui:
             raise SuiError("登录 s-ui 失败：" + str(res.get("msg")))
 
     def call(self, method, action, params=None, form=None, host=None, timeout=30):
+        # s-ui 用 SQLite：它自己在写流量统计、或刚恢复备份/刚重启时，偶尔会回「database is locked」。
+        # 这时写入并没有发生，等一下重试就好（最多约 20 秒）
+        for i in range(8):
+            try:
+                return self._call(method, action, params, form, host, timeout)
+            except SuiError as e:
+                if "database is locked" not in str(e) or i == 7:
+                    raise
+                time.sleep(min(0.5 * (2 ** i), 5))
+
+    def _call(self, method, action, params=None, form=None, host=None, timeout=30):
         host = host or self.host
         for attempt in range(2):
             try:
