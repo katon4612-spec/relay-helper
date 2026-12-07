@@ -45,7 +45,7 @@ sys.path.insert(0, HERE)
 import qrencoder  # noqa: E402  (vendored, MIT)
 
 CONFIG_PATH = os.environ.get("RELAY_HELPER_CONFIG", os.path.join(HERE, "config.json"))
-VERSION = "1.24.1"
+VERSION = "1.25.0"
 
 DEFAULTS = {
     "listen": "0.0.0.0",
@@ -2924,6 +2924,357 @@ def op_servers_overview(body):
     return {"servers": out}
 
 
+# ------------------------------------------------------- 一键迁移服务器 --
+# 主控上操作：旧服务器（被墙/要换）→ 新服务器（已装好 s-ui + 中转助手）。
+#   ① 检查两边版本（太旧自动在线更新）② 从旧服务器拉备份 ③ 推到新服务器恢复（连接密钥一起恢复）
+#   ④ 新服务器域名改成旧服务器的域名 ⑤ 停掉旧服务器 ⑥ 主控先用新 IP 连新服务器
+#   ⑦ 改域名解析（填了 Cloudflare 令牌就自动改，否则等你手动改）⑧ 解析生效后新服务器自动申请证书，主控改回用域名连
+MIGRATE_MIN = "1.25.0"
+MIGRATE_PATH = os.path.join(os.path.dirname(CONFIG_PATH), "migrate.json")
+MIGR = {}
+MIGR_LOCK = threading.RLock()
+
+
+def load_migr():
+    try:
+        with open(MIGRATE_PATH, encoding="utf-8") as f:
+            MIGR.update(json.load(f))
+    except Exception:
+        pass
+
+
+def save_migr():
+    tmp = MIGRATE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(MIGR, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, MIGRATE_PATH)
+
+
+def _mlog(sid, msg, stage=None, **kw):
+    with MIGR_LOCK:
+        m = MIGR.setdefault(sid, {"log": []})
+        m["log"].append([int(time.time()), msg])
+        m["log"] = m["log"][-60:]
+        if stage:
+            m["stage"] = stage
+        m.update(kw)
+        save_migr()
+
+
+def op_cert_issue(body):
+    """在本机重新申请证书（迁移后域名解析到这台时用）；申请到正规证书就重启中转助手生效。"""
+    env = dict(os.environ, RH_HTTPS_YES="1")
+    if body.get("cf_token"):
+        env["CF_Token"] = body["cf_token"]
+    try:
+        p = subprocess.run(["bash", os.path.join(HERE, "https.sh"), os.path.dirname(CONFIG_PATH), "force"], env=env,
+                           capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        out = (p.stdout or "") + (p.stderr or "")
+    except Exception as e:
+        raise SuiError("申请证书失败：%s" % e)
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            fresh = json.load(f)
+        for k in ("cert_file", "key_file", "https_mode", "https_declined"):
+            if k in fresh:
+                CFG[k] = fresh[k]
+    except Exception:
+        pass
+    st = cert_status()
+    if st.get("mode") in ("ok", "selfsigned"):
+        _restart_self(3)
+    return {"cert": st, "output": out.strip()[-600:]}
+
+
+def op_retire(body):
+    """被迁移掉的旧服务器：停掉并禁用 s-ui 和中转助手（客户已经转到新服务器）。"""
+    cmd = CFG.get("retire_cmd") or "sleep 2; systemctl disable --now s-ui; systemctl disable --now relay-helper"
+    subprocess.Popen(["sh", "-c", cmd], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {"retiring": True}
+
+
+def _cf_api(token, method, path, body=None):
+    req = urllib.request.Request("https://api.cloudflare.com/client/v4/" + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            res = json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            res = json.loads(e.read().decode())
+        except Exception:
+            raise SuiError("Cloudflare 返回 HTTP %s" % e.code)
+    if not res.get("success"):
+        raise SuiError("Cloudflare：%s" % "；".join(str(x.get("message")) for x in res.get("errors") or []) or "失败")
+    return res.get("result")
+
+
+def cf_set_a(token, domain, ip):
+    """把 domain 的 A 记录改成 ip（灰色云朵）；没有就新建。"""
+    labels = domain.split(".")
+    zone = None
+    for i in range(len(labels) - 1):
+        cand = ".".join(labels[i:])
+        if cand.count(".") < 1:
+            break
+        z = _cf_api(token, "GET", "zones?name=" + urllib.parse.quote(cand))
+        if z:
+            zone = z[0]
+            break
+    if not zone:
+        raise SuiError("Cloudflare 里找不到 %s 所在的域名（检查令牌有没有这个域名的权限）" % domain)
+    recs = _cf_api(token, "GET", "zones/%s/dns_records?type=A&name=%s" % (zone["id"], urllib.parse.quote(domain)))
+    if recs:
+        for r in recs:
+            _cf_api(token, "PATCH", "zones/%s/dns_records/%s" % (zone["id"], r["id"]), {"content": ip, "proxied": False})
+        return "updated"
+    _cf_api(token, "POST", "zones/%s/dns_records" % zone["id"], {"type": "A", "name": domain, "content": ip, "proxied": False, "ttl": 60})
+    return "created"
+
+
+def _wait_version(call, want, timeout=150):
+    end = time.time() + timeout
+    time.sleep(5)
+    while time.time() < end:
+        r = call()
+        if r.get("ok") and _vtuple(r.get("version") or "0") >= _vtuple(want):
+            return r
+        time.sleep(5)
+    return None
+
+
+def _migrate_worker(sid):
+    with MIGR_LOCK:
+        m = dict(MIGR[sid])
+    old = _server(sid)
+    new_sv = {"id": "_new", "url": m["new_url"], "token": m["new_token"], "insecure": True}
+    name = old.get("name") or old["url"]
+
+    def new_call(action, body=None, timeout=120):
+        try:
+            with _remote(new_sv, "api/" + action, json.dumps(body or {}).encode(), {"Content-Type": "application/json"}, timeout) as r:
+                return json.loads(r.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            return {"ok": False, "error": "HTTP %s" % e.code}
+        except Exception as e:
+            return {"ok": False, "error": str(getattr(e, "reason", e))}
+
+    try:
+        # ① 版本
+        r = new_call("ping", timeout=20)
+        if not r.get("ok"):
+            raise SuiError("连不上新服务器：%s（检查地址、连接密钥、安全组 2097 端口）" % (r.get("error") or ("密钥不对" if r.get("login") else "")))
+        if _vtuple(r.get("version") or "0") < _vtuple(MIGRATE_MIN):
+            _mlog(sid, "新服务器版本 %s 太旧，自动在线更新…" % r.get("version"))
+            new_call("update_run", timeout=180)
+            if not _wait_version(lambda: new_call("ping", timeout=15), MIGRATE_MIN):
+                raise SuiError("新服务器更新失败，请在新服务器上重新运行安装命令")
+        _mlog(sid, "新服务器正常")
+        r = proxy_json(sid, "ping", {}, 20)
+        if not r.get("ok"):
+            raise SuiError("主控连不上旧服务器「%s」：%s。旧服务器完全连不上时没法自动迁移，用手动「恢复备份」" % (name, r.get("error")))
+        if _vtuple(r.get("version") or "0") < _vtuple(MIGRATE_MIN):
+            _mlog(sid, "旧服务器版本 %s 太旧，自动在线更新…" % r.get("version"))
+            proxy_json(sid, "update_run", {}, 180)
+            if not _wait_version(lambda: proxy_json(sid, "ping", {}, 15), MIGRATE_MIN):
+                raise SuiError("旧服务器更新失败，在「服务器」页手动点更新后再迁移")
+        _mlog(sid, "旧服务器正常", stage="backup")
+        # ② 备份
+        import tempfile
+        fd, tmp = tempfile.mkstemp(prefix="rh-migr-", dir=os.path.dirname(CONFIG_PATH))
+        try:
+            with os.fdopen(fd, "wb") as f, _remote(old, "api/backup_download?full=0", timeout=900) as rr:
+                shutil.copyfileobj(rr, f)
+            size = os.path.getsize(tmp)
+            with open(tmp, "rb") as f:
+                head = f.read(2)
+            if head != b"\x1f\x8b":
+                raise SuiError("旧服务器的备份下载失败")
+            _mlog(sid, "已下载旧服务器备份（%.1f MB）" % (size / 1048576), stage="restore")
+            # ③ 恢复到新服务器（连接密钥一起恢复）
+            with open(tmp, "rb") as f, _remote(new_sv, "api/restore_upload", data=f, timeout=900,
+                                                headers={"Content-Type": "application/octet-stream", "Content-Length": str(size),
+                                                         "X-RH-Keep-Key": "1"}) as rr:
+                res = json.loads(rr.read().decode() or "{}")
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if not res.get("ok"):
+            raise SuiError("新服务器恢复失败：%s" % res.get("error"))
+        new_sv["token"] = old["token"] if res.get("key_kept") else new_sv["token"]
+        _mlog(sid, "新服务器已恢复：%s 个节点、%s 个用户%s" % (res.get("inbounds"), res.get("clients"),
+                                                         "" if res.get("core") == "ok" else "（⚠ s-ui 内核没起来，停掉旧服务器后会自动重启）"),
+              stage="domain", key_kept=bool(res.get("key_kept")))
+        for w in res.get("warnings") or []:
+            _mlog(sid, "⚠ " + w)
+        # ④ 域名
+        domain = m["domain"]
+        r = new_call("ping", timeout=20)
+        if r.get("ok") and domain and not is_ip(domain) and r.get("public_host") != domain:
+            r2 = new_call("change_domain", {"domain": domain, "force": True}, timeout=300)   # 解析还没切过来，只能强制
+            good = r2.get("ok") and r2.get("ok_here", True)
+            _mlog(sid, "新服务器域名改成 %s" % domain if good else "⚠ 新服务器域名没改成功：%s" % r2.get("error"))
+        # ⑤ 停旧服务器
+        if m.get("stop_old", True):
+            r = proxy_json(sid, "retire", {}, 30)
+            _mlog(sid, "已停掉旧服务器（s-ui 和中转助手都停了、开机不再启动）" if r.get("ok") else "⚠ 停旧服务器失败：%s，请手动关机" % r.get("error"))
+            time.sleep(4)   # 新服务器 s-ui 重启一次，确保用恢复后的配置干净地跑起来
+            new_call("sui_restart", timeout=60)
+        # ⑥ 主控先用新 IP 连
+        with SRV_LOCK:
+            for x in SERVERS:
+                if x["id"] == sid:
+                    x["url"], x["insecure"] = m["new_url"], True
+                    if res.get("key_kept"):
+                        x["token"] = old["token"]
+                    else:
+                        x["token"] = m["new_token"]
+            save_servers()
+        _mlog(sid, "主控已改连新服务器（暂时用 IP，等解析生效后改回域名）", stage="dns")
+        # ⑦ 解析
+        if is_ip(domain):
+            _mlog(sid, "旧服务器地址是 IP，不用改解析；客户链接里是旧 IP 的需要重新发", stage="done", done=int(time.time()))
+            return
+        if m.get("cf_token"):
+            try:
+                how = cf_set_a(m["cf_token"], domain, m["new_ip"])
+                _mlog(sid, "Cloudflare 解析已%s：%s → %s" % ("修改" if how == "updated" else "新建", domain, m["new_ip"]))
+            except Exception as e:
+                _mlog(sid, "⚠ 自动改解析失败：%s。请到 Cloudflare 手动把 %s 改成 %s" % (e, domain, m["new_ip"]))
+        else:
+            _mlog(sid, "请到 Cloudflare 把 %s 的 A 记录改成 %s（灰色云朵），改好后会自动继续" % (domain, m["new_ip"]))
+        _mlog(sid, "等待解析生效…", stage="wait_dns")
+    except Exception as e:
+        _mlog(sid, "✗ " + str(e), stage="failed", error=str(e))
+
+
+def _migrate_dns_tick(sid):
+    """解析生效后：新服务器申请证书 → 主控改回用域名连。"""
+    with MIGR_LOCK:
+        m = dict(MIGR.get(sid) or {})
+    if m.get("stage") != "wait_dns":
+        return
+    try:
+        ip = socket.gethostbyname(m["domain"])
+    except Exception:
+        ip = ""
+    if ip != m["new_ip"]:
+        return
+    _mlog(sid, "解析已生效（%s → %s），新服务器申请证书…" % (m["domain"], ip), stage="cert")
+    final = m["final_url"]
+    if final.startswith("https://"):
+        r = proxy_json(sid, "cert_issue", {"cf_token": m.get("cf_token") or ""}, 700)
+        mode = ((r.get("cert") or {}).get("mode")) if r.get("ok") else ""
+        _mlog(sid, "证书：%s" % ({"ok": "已申请到正规证书", "selfsigned": "没申请下来，先用自签名证书"}.get(mode) or (r.get("error") or mode)))
+        time.sleep(8)
+    else:
+        mode = "http"
+    with SRV_LOCK:
+        bak = None
+        for x in SERVERS:
+            if x["id"] == sid:
+                bak = dict(x)
+                x["url"], x["insecure"] = final, mode != "ok" and final.startswith("https://")
+        save_servers()
+    r = proxy_json(sid, "ping", {}, 20)
+    if not r.get("ok"):
+        with SRV_LOCK:
+            for x in SERVERS:
+                if x["id"] == sid and bak:
+                    x.update(bak)
+            save_servers()
+        _mlog(sid, "用域名还连不上（%s），稍后自动重试" % r.get("error"), stage="wait_dns")
+        return
+    _mlog(sid, "✓ 迁移完成：主控已改回用 %s 连接%s" % (final, "" if mode in ("ok", "http") else "（自签名证书，已勾选忽略证书校验）"),
+          stage="done", done=int(time.time()))
+    try:
+        tg_send("中转助手：服务器「%s」已迁移到 %s，迁移完成" % (_srv_name(sid), m["new_ip"]))
+    except Exception:
+        pass
+
+
+def migrate_loop():
+    time.sleep(10)
+    while True:
+        with MIGR_LOCK:
+            ids = [k for k, v in MIGR.items() if v.get("stage") == "wait_dns"]
+        for sid in ids:
+            try:
+                _migrate_dns_tick(sid)
+            except Exception as e:
+                sys.stderr.write("migrate: %s\n" % e)
+        time.sleep(30)
+
+
+def op_migrate_start(body):
+    sid = body.get("id") or ""
+    old = _server(sid)
+    new_url = _norm_url(body.get("new_url"))
+    new_token = (body.get("new_token") or "").strip()
+    if not new_token:
+        raise SuiError("请填新服务器的连接密钥（在新服务器「服务器」页复制）")
+    host = urllib.parse.urlsplit(new_url).hostname or ""
+    new_ip = host if is_ip(host) else resolve(host)
+    if not new_ip:
+        raise SuiError("新服务器地址解析不出 IP，请直接用 IP，例如 https://1.2.3.4:2097/kaide/")
+    domain = urllib.parse.urlsplit(old["url"]).hostname or ""
+    if new_ip == (resolve(domain) or domain) and not body.get("force"):
+        raise SuiError("新服务器的 IP 和旧服务器一样？请填新服务器的 IP")
+    with MIGR_LOCK:
+        cur = MIGR.get(sid) or {}
+        if cur.get("stage") not in (None, "done", "failed", "cancelled"):
+            raise SuiError("这台服务器正在迁移中")
+        cf = (body.get("cf_token") or "").strip()
+        if cf:
+            save_config({"cf_token": cf})
+        cf = cf or (CFG.get("cf_token") if body.get("use_saved_cf", True) else "")
+        MIGR[sid] = {"name": old.get("name") or domain, "new_url": new_url, "new_token": new_token, "new_ip": new_ip,
+                     "domain": domain, "final_url": old["url"], "old_url": old["url"], "cf_token": cf or "",
+                     "stop_old": bool(body.get("stop_old", True)), "started": int(time.time()), "stage": "check", "log": []}
+        save_migr()
+    _mlog(sid, "开始迁移「%s」→ %s" % (old.get("name") or domain, new_ip))
+    threading.Thread(target=_migrate_worker, args=(sid,), daemon=True).start()
+    return {"started": True}
+
+
+def op_migrate_status(body):
+    with MIGR_LOCK:
+        out = {}
+        for k, v in MIGR.items():
+            d = {x: v.get(x) for x in ("name", "new_ip", "domain", "stage", "log", "started", "done", "error", "final_url", "new_url")}
+            out[k] = d
+    return {"migrations": out, "cf_saved": bool(CFG.get("cf_token"))}
+
+
+def op_migrate_check(body):
+    """「解析我改好了」：马上检查一次。"""
+    sid = body.get("id") or ""
+    _migrate_dns_tick(sid)
+    with MIGR_LOCK:
+        return {"stage": (MIGR.get(sid) or {}).get("stage")}
+
+
+def op_migrate_clear(body):
+    sid = body.get("id") or ""
+    with MIGR_LOCK:
+        m = MIGR.get(sid)
+        if m and m.get("stage") in ("wait_dns",):
+            m["stage"] = "cancelled"
+        else:
+            MIGR.pop(sid, None)
+        save_migr()
+    return {}
+
+
+def op_sui_restart(body):
+    subprocess.run(CFG.get("sui_restart_cmd") or "systemctl restart s-ui", shell=True, timeout=60, capture_output=True)
+    return {}
+
+
 # ------------------------------------------------------------- 限速 --
 # 每条线路有自己的端口，按端口用 Linux tc 限速（443 共用端口不限）。上传、下载用同一个数。
 #   发给客户（下载）：网卡出口换成 HTB 排队整形，每条线路一个类（线路下几个协议端口共用这一个速度），
@@ -4059,7 +4410,10 @@ OPS.update({"set_limits": op_set_limits, "reset_traffic": op_reset_traffic, "kic
             "local_token_reset": op_local_token_reset, "pool_list": op_pool_list, "pool_import": op_pool_import,
             "pool_update": op_pool_update, "pool_delete": op_pool_delete, "pool_check": op_pool_check,
             "pool_candidates": op_pool_candidates, "pool_switch": op_pool_switch, "pool_auto": op_pool_auto, "pool_geo": op_pool_geo, "pool_export": op_pool_export,
-            "pool_sync": op_pool_sync, "pool_share": op_pool_share})
+            "pool_sync": op_pool_sync, "pool_share": op_pool_share,
+            "cert_issue": op_cert_issue, "retire": op_retire, "sui_restart": op_sui_restart,
+            "migrate_start": op_migrate_start, "migrate_status": op_migrate_status, "migrate_check": op_migrate_check,
+            "migrate_clear": op_migrate_clear})
 
 
 # ------------------------------------------------------------- web server --
@@ -4904,6 +5258,7 @@ def op_update_rollback(body):
 OPS.update({"set_path": op_set_path, "servers_unify_path": op_servers_unify_path})
 LOCAL_ONLY.add("servers_unify_path")
 LOCAL_ONLY.add("pool_share")
+LOCAL_ONLY.update({"migrate_start", "migrate_status", "migrate_check", "migrate_clear"})
 OPS.update({"update_check": op_update_check, "update_run": op_update_run, "update_rollback": op_update_rollback})
 
 
@@ -5520,6 +5875,8 @@ def main():
     threading.Thread(target=speed_loop, daemon=True).start()
     threading.Thread(target=tls_bootstrap, daemon=True).start()
     threading.Thread(target=pool_recheck_loop, daemon=True).start()
+    load_migr()
+    threading.Thread(target=migrate_loop, daemon=True).start()
     if not CFG.get("api_token"):
         save_config({"api_token": secrets.token_urlsafe(24)})
     threading.Thread(target=monitor_loop, daemon=True).start()

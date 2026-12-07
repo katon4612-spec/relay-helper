@@ -1022,6 +1022,46 @@ function poolImportDlg(){
 }
 
 /* ---------------- 服务器 ---------------- */
+/* ---------------- 一键迁移服务器 ---------------- */
+const MSTAGE={check:"检查两台服务器",backup:"下载旧服务器备份",restore:"恢复到新服务器",domain:"设置新服务器",dns:"切换连接",wait_dns:"等待域名解析生效",cert:"申请证书",done:"完成",failed:"失败",cancelled:"已取消"};
+async function drawMigrations(){
+  const box=$("#migbox");if(!box)return;let x;try{x=await api("migrate_status",{},{local:true})}catch(e){return}
+  if(!$("#migbox"))return;state.cfSaved=x.cf_saved;
+  const list=Object.entries(x.migrations||{}).filter(([k,m])=>m.stage!=="done"||Date.now()/1000-(m.done||0)<86400);
+  H("#migbox",list.map(([sid,m])=>{const run=!["done","failed","cancelled"].includes(m.stage);
+    return `<div class="card" style="margin:12px 0 0;border:1px solid var(--line)"><div class="row" style="justify-content:space-between;align-items:center"><b>迁移「${esc(m.name)}」→ ${esc(m.new_ip)}</b>
+    <span class="tag ${m.stage==="done"?"ok":m.stage==="failed"?"bad":"warn"}">${run?'<span class="spin"></span> ':""}${esc(MSTAGE[m.stage]||m.stage)}</span></div>
+    ${m.stage==="wait_dns"?`<div class="warnbox" style="margin-top:8px"><b>到 Cloudflare 把 <span class="mono">${esc(m.domain)}</span> 的 A 记录改成 <span class="mono">${esc(m.new_ip)}</span>（灰色云朵）</b><div>改好后每 30 秒自动检查一次，生效后自动申请证书、主控改回用域名连接，不用再操作。客户的运营商 DNS 缓存可能要几分钟到几小时。</div>
+      <div class="row" style="margin-top:6px"><button class="sm pri" data-mgchk="${esc(sid)}">我改好了，马上检查</button></div></div>`:""}
+    <div class="sib miglog" style="margin-top:8px;max-height:220px;overflow:auto;line-height:1.7">${(m.log||[]).map(([t,l])=>`<div><span class="muted mono">${new Date(t*1000).toLocaleTimeString()}</span> ${esc(l)}</div>`).join("")}</div>
+    ${!run||m.stage==="wait_dns"?`<div class="row" style="margin-top:6px"><button class="sm" data-mgclr="${esc(sid)}">${m.stage==="wait_dns"?"不等了（取消自动接续）":"关闭这条记录"}</button></div>`:""}</div>`}).join(""));
+  document.querySelectorAll(".miglog").forEach(e=>e.scrollTop=e.scrollHeight);
+  document.querySelectorAll("[data-mgchk]").forEach(b=>b.onclick=async()=>{b.disabled=true;b.innerHTML='<span class="spin"></span>';try{const r=await api("migrate_check",{id:b.dataset.mgchk},{local:true});if(r.stage==="wait_dns")toast("解析还没生效（主控这边查到的还是旧 IP），稍等再试",5000)}catch(e){toast(e.message)}drawMigrations()});
+  document.querySelectorAll("[data-mgclr]").forEach(b=>b.onclick=async()=>{await api("migrate_clear",{id:b.dataset.mgclr},{local:true});drawMigrations()});
+  clearTimeout(state.migT);if(list.some(([k,m])=>!["done","failed","cancelled"].includes(m.stage)))state.migT=setTimeout(()=>{if(state.tab==="servers")drawMigrations()},3000);
+  if(list.some(([k,m])=>m.stage==="done"&&Date.now()/1000-(m.done||0)<10)){loadServers()}
+}
+function migrateDlg(sv){
+  if(!sv)return;const host=(()=>{try{return new URL(sv.url).hostname}catch(e){return sv.url}})();
+  modal(`<h2 style="margin-top:0">迁移服务器：${esc(sv.name)}</h2>
+  <p class="hint">把「${esc(sv.name)}」（${esc(host)}）上的全部线路、用户、到期、流量、限额、落地库搬到新服务器，<b>客户链接和订阅都不用换</b>，双中转照常同步。</p>
+  <ol class="hint" style="line-height:1.8;padding-left:20px;margin:6px 0">
+   <li>新服务器先装好 s-ui 和中转助手（安装时域名填 <b class="mono">${esc(host)}</b> 或直接回车都行），安全组放行 80、2095、2097、10000-60000（TCP+UDP）。</li>
+   <li>打开新服务器的中转助手（<span class="mono">https://新IP:2097/kaide/</span>），在「服务器」页复制「本机连接密钥」，填到下面。</li></ol>
+  <div class="row"><label style="flex:1">新服务器地址<input id="mgurl" placeholder="https://新IP:2097/kaide/" style="width:100%"></label></div>
+  <div class="row"><label style="flex:1">新服务器的连接密钥<input id="mgtok" style="width:100%"></label></div>
+  <div class="row"><label style="flex:1">Cloudflare API 令牌（选填，填了自动改解析）<input id="mgcf" placeholder="${state.cfSaved?"已保存过，留空就用保存的":"需要「编辑区域 DNS」权限；不填就迁移后手动改解析"}" style="width:100%"></label></div>
+  <label class="ck"><input type="checkbox" id="mgstop" checked>迁移后停掉旧服务器（s-ui 和中转助手都停、开机不再启动）</label>
+  <p class="hint">接下来全自动：检查版本（旧了自动更新）→ 拉旧服务器备份 → 恢复到新服务器（连接密钥一起恢复）→ 停旧服务器 → 改解析 → 解析生效后新服务器自动申请证书、主控改回用域名连接。客户会断开几十秒到解析生效为止。</p>
+  <div class="row" style="margin-top:10px"><button class="pri" id="mggo">开始迁移</button><button id="mgcl">取消</button></div><p id="mgmsg"></p>`);
+  $("#mgcl").onclick=closeModal;
+  $("#mggo").onclick=async()=>{const u=$("#mgurl").value.trim(),t=$("#mgtok").value.trim();if(!u||!t)return toast("请填新服务器地址和连接密钥");
+    if(!confirm(`确定把「${sv.name}」迁移到 ${u}？\n\n新服务器上原有的节点会被替换。`))return;
+    const b=$("#mggo");b.disabled=true;b.innerHTML='<span class="spin"></span> 启动中…';
+    try{await api("migrate_start",{id:sv.id,new_url:u,new_token:t,cf_token:$("#mgcf").value.trim(),stop_old:$("#mgstop").checked},{local:true});closeModal();toast("已开始迁移，进度在本页下方",5000);drawMigrations();
+      setTimeout(()=>{const x=$("#migbox");if(x)x.scrollIntoView({behavior:"smooth"})},400)}
+    catch(e){H("#mgmsg",`<span class="err">${esc(e.message)}</span>`);b.disabled=false;b.textContent="开始迁移"}};
+}
 async function renderServers(){
   const m=$("#main");m.innerHTML='<div class="card"><span class="spin"></span> 正在读取各服务器…</div>';
   await loadServers();
@@ -1036,7 +1076,8 @@ async function renderServers(){
   ${ov.map(s=>`<tr><td><b>${esc(s.name)}</b>${s.id===state.srv?' <span class="tag ok">正在管理</span>':""}</td><td class="mono">${esc(s.public_host||s.url)}</td>
     <td>${s.ok?`<span class="tag ok">在线</span> <span class="muted" style="font-size:12px">v${esc(s.version||"?")}</span>${latest&&vcmp(s.version,latest)<0?` <button class="sm pri" data-up="${esc(s.id)}" data-nm="${esc(s.name)}">更新到 v${esc(latest)}</button>`:""}`:`<span class="tag bad" title="${esc(s.error)}">连不上</span><div class="sib" style="max-width:260px">${esc(s.error)}</div>`}</td>
     <td>${s.ok?`${s.lines} <span class="muted">（${s.nodes} 节点）</span>`:"-"}</td><td>${s.ok?cell(s.soon,"warn"):"-"}</td><td>${s.ok?cell(s.expired,"bad"):"-"}</td><td>${s.ok?cell(s.bad,"bad"):"-"}</td>
-    <td><div class="acts"><button class="sm" data-go="${esc(s.id)}">管理</button>${s.id!=="local"?`<button class="sm" data-ed="${esc(s.id)}">编辑</button><button class="sm danger" data-rm="${esc(s.id)}">移除</button>`:""}</div></td></tr>`).join("")}</table>
+    <td><div class="acts"><button class="sm" data-go="${esc(s.id)}">管理</button>${s.id!=="local"?`<button class="sm" data-ed="${esc(s.id)}">编辑</button><button class="sm" data-mg="${esc(s.id)}" title="被墙了 / 要换机器：把这台的全部线路搬到新服务器">迁移</button><button class="sm danger" data-rm="${esc(s.id)}">移除</button>`:""}</div></td></tr>`).join("")}</table>
+  <div id="migbox"></div>
   ${ov.length?`<div class="row" style="margin-top:10px"><button class="sm" id="unipath">所有服务器统一用 /kaide/ 路径</button><span class="hint">改完旧地址照样能打开，客户订阅不受影响</span></div>`:""}
   ${old.length>1?`<div class="row" style="margin-top:10px"><button class="pri" id="upall">全部更新到 v${esc(latest)}（${old.length} 台）</button><span class="hint">主控最后更新</span></div>`:""}
   <div class="row" style="margin-top:14px"><label style="flex:1">在所有服务器里找客户 / 节点 / 落地 IP<input id="gq" placeholder="如：见山 或 216.36" style="width:100%"></label></div>
@@ -1077,6 +1118,8 @@ async function renderServers(){
   document.querySelectorAll("[data-ed]").forEach(b=>b.onclick=()=>{const s=state.servers.find(x=>x.id===b.dataset.ed);editing=s.id;
     $("#sfh").textContent="编辑服务器："+s.name;$("#sname").value=s.name;$("#surl").value=s.url;$("#stok").value="";$("#stok").placeholder="不改密钥就留空";$("#sins").checked=s.insecure;$("#ssv").textContent="保存并测试连接";$("#scn").style.display="";$("#sname").scrollIntoView({behavior:"smooth",block:"center"})});
   $("#scn").onclick=()=>renderServers();
+  document.querySelectorAll("[data-mg]").forEach(b=>b.onclick=()=>migrateDlg(state.servers.find(x=>x.id===b.dataset.mg)));
+  drawMigrations();
   document.querySelectorAll("[data-rm]").forEach(b=>b.onclick=async()=>{const s=state.servers.find(x=>x.id===b.dataset.rm);
     if(!confirm(`从列表里移除「${s.name}」？只是不在这里管理了，那台服务器上的节点不受影响。`))return;
     await api("server_del",{id:s.id},{local:true});if(state.srv===s.id)state.srv="local",LS.set("rh_srv","local");toast("已移除");renderServers()});
