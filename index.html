@@ -722,7 +722,7 @@ function drawTable(){
    <button class="sm" id="selexp" ${expG.length?"":"disabled"} title="整条线路的客户端都已过期">选中已过期（${expG.length}）</button>
    <button class="sm" id="selbad" ${badG.length?"":"disabled"} title="最近一次检测落地不通的线路（自动巡检或手动检测的结果）">选中落地不通（${badG.length}）</button>${nsel?`<button class="sm" id="selnone">取消选择</button>
    <button class="sm" id="bchk">批量检测</button><button class="sm" id="bren">批量续期</button><button class="sm" id="baddp">批量加协议</button><button class="sm" id="blim">批量限额</button><button class="sm" id="bdis">停用</button><button class="sm" id="ben">启用</button><button class="sm" id="bauto" title="落地不通时自动从落地库换同国家的落地">开自动换</button><button class="sm" id="bnoauto">关自动换</button>
-   <button class="sm" id="bport">批量换端口</button><button class="sm" id="blinks">导出链接</button><button class="sm" id="bqrs" title="勾选的节点二维码打成一个压缩包下载，图片名 = 节点名">导出二维码</button><button class="sm" id="bfob" title="勾选的线路里设了备用落地的，全部手动切到备用（不会自动切回）">切到备用落地</button><button class="sm" id="bfop" title="勾选的线路里正在走备用的，全部切回主落地">切回主落地</button><button class="sm danger" id="bdel">批量删除</button>`:""}`;
+   <button class="sm" id="bport">批量换端口</button><button class="sm" id="blinks">导出链接</button><button class="sm" id="bqrs" title="勾选的节点二维码打成一个压缩包下载，图片名 = 节点名">导出二维码</button><button class="sm" id="bfob" title="勾选的线路里设了备用落地的，全部手动切到备用并锁定（不会自动切回）；已经在走备用的也会锁定">切到备用落地</button><button class="sm" id="bfop" title="勾选的线路里正在走备用的，全部切回主落地">切回主落地</button><button class="sm danger" id="bdel">批量删除</button>`:""}`;
   const exps=g=>new Set(g.map(r=>r.expiry||0)).size>1;
   $("#tbl").innerHTML=`<table class="rt mt"><tr><th></th><th>节点名</th><th>入站</th><th>落地</th><th>到期</th><th>流量</th><th>设备</th><th>检测</th><th>操作</th></tr>
   ${gs.map(g=>{const n=g.length,m=g[0],on=g.every(r=>state.sel.has(r.tag));
@@ -791,8 +791,8 @@ async function exportLinks(tags){
   }catch(e){closeModal();toast(e.message)}
 }
 async function bulkFo(to){
-  const seen=new Set(),tags=[];for(const t of state.sel){const r=byTag(t);const f=foOf(r);if(!r||!f||seen.has(r.outbound_tag)||f.active===to)continue;seen.add(r.outbound_tag);tags.push(r.tag)}
-  if(!tags.length)return toast(to==="backup"?"勾选的线路里没有可以切到备用的（没设备用落地，或已经在走备用）":"勾选的线路里没有正在走备用的");
+  const seen=new Set(),tags=[];for(const t of state.sel){const r=byTag(t);const f=foOf(r);if(!r||!f||seen.has(r.outbound_tag)||(f.active===to&&(to==="primary"||f.manual)))continue;seen.add(r.outbound_tag);tags.push(r.tag)}
+  if(!tags.length)return toast(to==="backup"?"勾选的线路里没有可以切到备用的（没设备用落地，或已经是「备用中（手动）」）":"勾选的线路里没有正在走备用的");
   if(!confirm(`把 ${tags.length} 条线路切到${to==="backup"?"备用":"主"}落地？\n正在使用的连接会断开重连几秒。${to==="backup"?"\n手动切到备用的，主落地恢复了也不会自动切回。":""}`))return;
   const b=$(to==="backup"?"#bfob":"#bfop");let ok=0,bad=[];
   for(let i=0;i<tags.length;i++){if(b)b.innerHTML=`<span class="spin"></span> ${i+1}/${tags.length}`;
