@@ -45,7 +45,7 @@ sys.path.insert(0, HERE)
 import qrencoder  # noqa: E402  (vendored, MIT)
 
 CONFIG_PATH = os.environ.get("RELAY_HELPER_CONFIG", os.path.join(HERE, "config.json"))
-VERSION = "1.25.0"
+VERSION = "1.25.1"
 
 DEFAULTS = {
     "listen": "0.0.0.0",
@@ -2221,6 +2221,7 @@ def _fo_swap(okey, to, reason):
         _write_ob(obs, f["standby"], f[other])  # 另一个放进待命出站，继续检测
         f["active"] = to
         f["switched"] = int(time.time())
+        f["manual"] = False   # 手动切到备用时由 op_failover_switch 再标上
         try:
             twin_mark(okey, f[to])
         except Exception as e:
@@ -2311,6 +2312,12 @@ def op_failover_switch(body):
     if row["outbound_tag"] not in FO:
         raise SuiError("这条线路还没有备用落地")
     did = _fo_swap(row["outbound_tag"], to, "手动切换")
+    with FO_LOCK:
+        f = FO.get(row["outbound_tag"])
+        if f:
+            # 手动切到备用 = 你明确要用备用：主落地恢复了也不自动切回（备用不通时仍会切回主，保证能用）
+            f["manual"] = (to == "backup")
+            save_fo()
     return {"switched": did}
 
 
@@ -2345,7 +2352,7 @@ def fo_summary():
             st = FO_STATE.get(k) or {}
             pi, bi = landing_info(f.get("primary") or {}), landing_info(f.get("backup") or {})
             pi["country"], bi["country"] = f.get("pcountry", ""), f.get("bcountry", "")
-            out[k] = {"active": f.get("active"), "auto_back": f.get("auto_back", True), "switched": f.get("switched", 0),
+            out[k] = {"active": f.get("active"), "auto_back": f.get("auto_back", True), "manual": bool(f.get("manual")), "switched": f.get("switched", 0),
                       "primary": pi, "backup": bi, "standby_tag": f.get("standby"),
                       "log": (f.get("log") or [])[:5],
                       "state": {"active": st.get("active"), "standby": st.get("standby"), "ts": st.get("ts", 0)}}
@@ -2381,6 +2388,8 @@ def failover_once():
         st = FO_STATE.setdefault(k, {"afails": 0, "sok": 0})
         st.update(active=dict(a, ts=now), standby=dict(s, ts=now), ts=now)
         st["afails"] = 0 if a["ok"] else st.get("afails", 0) + 1
+        if a["ok"]:
+            st["pinwarn"] = False
         st["sok"] = st.get("sok", 0) + 1 if s["ok"] else 0
         # 检测列显示在用落地的状态
         HEALTH[k] = {"ok": a["ok"], "delay": a.get("delay"), "error": a.get("error"), "fails": st["afails"], "ts": now,
@@ -2399,9 +2408,14 @@ def failover_once():
                     st["both"] = True
                     tg_send("⚠️ %s 主落地 %s 和备用落地 %s 都不通（%s）" % (name, pa, ba, host))
             else:
-                if f.get("auto_back", True) and st["sok"] >= back_need:
+                if f.get("auto_back", True) and not f.get("manual") and st["sok"] >= back_need:
                     if _fo_swap(k, "primary", "主落地已恢复（连续 %d 次检测正常），自动切回" % st["sok"]):
                         tg_send("↩️ %s 主落地 %s 已恢复，已自动切回（%s）" % (name, pa, host))
+                elif st["afails"] >= need and s["ok"] and (f.get("manual") or not f.get("auto_back", True)):
+                    # 你手动切到备用、或关了「自动切回」：备用不通也不动，只提醒一次
+                    if not st.get("pinwarn"):
+                        st["pinwarn"] = True
+                        tg_send("⚠️ %s 备用落地 %s 不通（主落地 %s 正常）。这条是你手动指定走备用的，没有自动切回，需要的话到面板手动切（%s）" % (name, ba, pa, host))
                 elif st["afails"] >= need and s["ok"]:
                     if _fo_swap(k, "primary", "备用落地不通，主落地正常，切回主落地"):
                         tg_send("🔁 %s 备用落地 %s 不通，已切回主落地 %s（%s）" % (name, ba, pa, host))
