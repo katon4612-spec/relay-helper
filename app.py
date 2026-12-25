@@ -45,7 +45,7 @@ sys.path.insert(0, HERE)
 import qrencoder  # noqa: E402  (vendored, MIT)
 
 CONFIG_PATH = os.environ.get("RELAY_HELPER_CONFIG", os.path.join(HERE, "config.json"))
-VERSION = "1.25.4"
+VERSION = "1.25.5"
 
 DEFAULTS = {
     "listen": "0.0.0.0",
@@ -5174,13 +5174,23 @@ def _can_self_update():
 
 def op_update_check(body):
     base, _ = _upd_urls()
-    latest, notes = "", []
-    try:
-        j = json.loads(_fetch(base + "version.json?t=%d" % time.time(), 15).decode("utf-8"))
-        latest = j.get("version") or ""
-        notes = [n for n in j.get("changes") or [] if _vtuple(n.get("version")) > _vtuple(VERSION)][:15]
-    except Exception:
-        pass
+    latest, notes, errs = "", [], []
+    # raw.githubusercontent 偶尔会回 503（Backend.max_conn reached）或被墙：换 GitHub API、jsDelivr 再试
+    srcs = [base + "version.json?t=%d" % time.time(),
+            "https://api.github.com/repos/%s/contents/version.json?ref=main" % UPDATE_REPO,
+            "https://cdn.jsdelivr.net/gh/%s@main/version.json" % UPDATE_REPO]
+    for u in srcs:
+        try:
+            raw = _fetch(u, 15).decode("utf-8")
+            j = json.loads(raw)
+            if "content" in j and "version" not in j:   # GitHub API：base64 包着
+                j = json.loads(base64.b64decode(j["content"]).decode("utf-8"))
+            latest = j.get("version") or ""
+            notes = [n for n in j.get("changes") or [] if _vtuple(n.get("version")) > _vtuple(VERSION)][:15]
+            if latest:
+                break
+        except Exception as e:
+            errs.append(str(e))
     if not latest:
         try:
             m = re.search(r'^VERSION = "([^"]+)"', _fetch(base + "app.py?t=%d" % time.time(), 20).decode("utf-8", "replace"), re.M)

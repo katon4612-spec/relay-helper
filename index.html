@@ -511,7 +511,7 @@ function healthCell(g){const m=g[0];const c=state.checks[m.tag];if(c)return pcHt
 /* ---------------- 在线更新 ---------------- */
 function vcmp(a,b){const x=String(a||"").split(".").map(Number),y=String(b||"").split(".").map(Number);for(let i=0;i<3;i++){const d=(x[i]||0)-(y[i]||0);if(d)return d}return 0}
 async function checkUpdate(force){   // 本机（主控）去 GitHub 看最新版本，12 小时缓存
-  try{const c=JSON.parse(LS.get("rh_upd")||"null");if(!force&&c&&Date.now()-c.t<12*3600e3&&c.cur===state.ver)return c.x}catch(e){}
+  try{const c=JSON.parse(LS.get("rh_upd")||"null");if(!force&&c&&Date.now()-c.t<30*60e3&&c.cur===state.ver)return c.x}catch(e){}
   const x=await api("update_check",{},{local:true});state.ver=x.current;LS.set("rh_upd",JSON.stringify({t:Date.now(),x,cur:x.current}));return x}
 function updDot(x){const b=document.querySelector('header nav button[data-t="settings"]');if(b)b.classList.toggle("dot",!!(x&&x.has_update))}
 async function doUpdate(srv,latest,name,onDone){
@@ -1080,7 +1080,7 @@ async function renderServers(fresh){
   if(fresh&&(document.querySelector(".modal.show")||(document.activeElement&&/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))))return;   // 正在填东西就不打断
   if(cachedAt)setTimeout(()=>{if(state.tab==="servers")renderServers(true)},50);
   const L=state.local||{};
-  let latest="";try{latest=(await checkUpdate(false)).latest}catch(e){}
+  let latest="";try{latest=(await checkUpdate(!!fresh)).latest}catch(e){}
   const old=ov.filter(s=>s.ok&&latest&&vcmp(s.version,latest)<0);
   const cell=(v,cls)=>v?`<span class="tag ${cls}">${v}</span>`:'<span class="muted">0</span>';
   m.innerHTML=`<div class="card"><h2>所有服务器${cachedAt?` <span class="muted" style="font-size:13px;font-weight:400"><span class="spin"></span> 先显示 ${Math.max(0,Math.round(Date.now()/1000-cachedAt))} 秒前的状态，正在刷新…</span>`:""}</h2>
