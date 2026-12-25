@@ -45,7 +45,7 @@ sys.path.insert(0, HERE)
 import qrencoder  # noqa: E402  (vendored, MIT)
 
 CONFIG_PATH = os.environ.get("RELAY_HELPER_CONFIG", os.path.join(HERE, "config.json"))
-VERSION = "1.25.2"
+VERSION = "1.25.3"
 
 DEFAULTS = {
     "listen": "0.0.0.0",
@@ -5615,8 +5615,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
+        # 响应头和内容合成一次发出（分两次发会多等一个来回）
+        self._headers_buffer.append(b"\r\n")
+        self._headers_buffer.append(body)
+        self.flush_headers()
 
     def _authed(self):
         return self._session() or self._token_ok()
@@ -5647,6 +5649,10 @@ class Handler(BaseHTTPRequestHandler):
             self.request.settimeout(15)
             self.request.do_handshake()
             self.request.settimeout(None)
+        try:   # 关掉 Nagle：小响应立刻发出，不等对方 ACK（Windows 客户端延迟 ACK 最多 200ms，每次点击都会白等）
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         super().setup()
 
     def _alias(self):
