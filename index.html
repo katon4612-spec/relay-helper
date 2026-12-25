@@ -1072,16 +1072,18 @@ function migrateDlg(sv){
       setTimeout(()=>{const x=$("#migbox");if(x)x.scrollIntoView({behavior:"smooth"})},400)}
     catch(e){H("#mgmsg",`<span class="err">${esc(e.message)}</span>`);b.disabled=false;b.textContent="开始迁移"}};
 }
-async function renderServers(){
-  const m=$("#main");m.innerHTML='<div class="card"><span class="spin"></span> 正在读取各服务器…</div>';
+async function renderServers(fresh){
+  const m=$("#main");if(!fresh)m.innerHTML='<div class="card"><span class="spin"></span> 正在读取各服务器…</div>';
   await loadServers();
-  let ov;try{ov=(await api("servers_overview",{},{local:true})).servers}catch(e){return H("#main",`<div class="card err">${esc(e.message)}</div>`)}
+  let ov,cachedAt=0;try{const x=await api("servers_overview",fresh?{}:{cached:true},{local:true});ov=x.servers;cachedAt=x.cached_at||0}catch(e){return H("#main",`<div class="card err">${esc(e.message)}</div>`)}
   if(!$("#main")||state.tab!=="servers")return;
+  if(fresh&&(document.querySelector(".modal.show")||(document.activeElement&&/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))))return;   // 正在填东西就不打断
+  if(cachedAt)setTimeout(()=>{if(state.tab==="servers")renderServers(true)},50);
   const L=state.local||{};
   let latest="";try{latest=(await checkUpdate(false)).latest}catch(e){}
   const old=ov.filter(s=>s.ok&&latest&&vcmp(s.version,latest)<0);
   const cell=(v,cls)=>v?`<span class="tag ${cls}">${v}</span>`:'<span class="muted">0</span>';
-  m.innerHTML=`<div class="card"><h2>所有服务器</h2>
+  m.innerHTML=`<div class="card"><h2>所有服务器${cachedAt?` <span class="muted" style="font-size:13px;font-weight:400"><span class="spin"></span> 先显示 ${Math.max(0,Math.round(Date.now()/1000-cachedAt))} 秒前的状态，正在刷新…</span>`:""}</h2>
   <table><tr><th>服务器</th><th>地址</th><th>状态</th><th>线路</th><th>7 天内到期</th><th>已过期</th><th>落地不通</th><th></th></tr>
   ${ov.map(s=>`<tr><td><b>${esc(s.name)}</b>${s.id===state.srv?' <span class="tag ok">正在管理</span>':""}</td><td class="mono">${esc(s.public_host||s.url)}</td>
     <td>${s.ok?`<span class="tag ok">在线</span> <span class="muted" style="font-size:12px">v${esc(s.version||"?")}</span>${latest&&vcmp(s.version,latest)<0?` <button class="sm pri" data-up="${esc(s.id)}" data-nm="${esc(s.name)}">更新到 v${esc(latest)}</button>`:""}`:`<span class="tag bad" title="${esc(s.error)}">连不上</span><div class="sib" style="max-width:260px">${esc(s.error)}</div>`}</td>

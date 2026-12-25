@@ -45,7 +45,7 @@ sys.path.insert(0, HERE)
 import qrencoder  # noqa: E402  (vendored, MIT)
 
 CONFIG_PATH = os.environ.get("RELAY_HELPER_CONFIG", os.path.join(HERE, "config.json"))
-VERSION = "1.25.3"
+VERSION = "1.25.4"
 
 DEFAULTS = {
     "listen": "0.0.0.0",
@@ -2865,6 +2865,7 @@ def op_servers_unify_path(body):
 
 
 def op_server_save(body):
+    SRV_OV["servers"] = None
     url = _norm_url(body.get("url"))
     sid = body.get("id") or secrets.token_hex(4)
     with SRV_LOCK:
@@ -2896,6 +2897,7 @@ def op_server_save(body):
 
 
 def op_server_del(body):
+    SRV_OV["servers"] = None
     with SRV_LOCK:
         SERVERS[:] = [s for s in SERVERS if s.get("id") != body.get("id")]
         save_servers()
@@ -2927,14 +2929,22 @@ def _summary(res):
             "rows": [{"tag": r["tag"], "landing": r.get("landing") or "", "expiry": r.get("expiry") or 0, "enable": r.get("enable")} for r in rows]}
 
 
+SRV_OV = {"ts": 0, "servers": None}
+
+
 def op_servers_overview(body):
+    """服务器页总览。cached=True：有 5 分钟内的结果就直接返回（页面秒开），前端再要一次新的。
+    各台同时问、最多等 8 秒：一台连不上不会拖住整页。"""
+    if body.get("cached") and SRV_OV["servers"] is not None and time.time() - SRV_OV["ts"] < 300:
+        return {"servers": SRV_OV["servers"], "cached_at": SRV_OV["ts"]}
     with SRV_LOCK:
         lst = list(SERVERS)
     out = [dict(_summary(dict(op_list({}), ok=True)), id="local", name="本机", url=base_url())]
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        res = list(ex.map(lambda s: (s, proxy_json(s["id"], "list", {}, timeout=25)), lst))
+    with ThreadPoolExecutor(max_workers=max(1, min(32, len(lst)))) as ex:
+        res = list(ex.map(lambda s: (s, proxy_json(s["id"], "list", {}, timeout=8)), lst))
     for s, r in res:
         out.append(dict(_summary(r), id=s["id"], name=s.get("name", ""), url=s["url"]))
+    SRV_OV.update(ts=int(time.time()), servers=out)
     return {"servers": out}
 
 
