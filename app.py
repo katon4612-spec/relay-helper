@@ -45,7 +45,7 @@ sys.path.insert(0, HERE)
 import qrencoder  # noqa: E402  (vendored, MIT)
 
 CONFIG_PATH = os.environ.get("RELAY_HELPER_CONFIG", os.path.join(HERE, "config.json"))
-VERSION = "1.25.5"
+VERSION = "1.25.6"
 
 DEFAULTS = {
     "listen": "0.0.0.0",
@@ -2930,12 +2930,23 @@ def _summary(res):
 
 
 SRV_OV = {"ts": 0, "servers": None}
+SRV_OV_PATH = os.path.join(os.path.dirname(CONFIG_PATH), "overview-cache.json")
+
+
+def _ov_load():
+    try:
+        with open(SRV_OV_PATH, encoding="utf-8") as f:
+            SRV_OV.update(json.load(f))
+    except Exception:
+        pass
 
 
 def op_servers_overview(body):
     """服务器页总览。cached=True：有 5 分钟内的结果就直接返回（页面秒开），前端再要一次新的。
     各台同时问、最多等 8 秒：一台连不上不会拖住整页。"""
-    if body.get("cached") and SRV_OV["servers"] is not None and time.time() - SRV_OV["ts"] < 300:
+    if body.get("cached") and SRV_OV["servers"] is None and SRV_OV["ts"] == 0:
+        _ov_load()   # 刚重启：用上次存下的（服务器页照样秒开）
+    if body.get("cached") and SRV_OV["servers"] is not None and time.time() - SRV_OV["ts"] < 6 * 3600:
         return {"servers": SRV_OV["servers"], "cached_at": SRV_OV["ts"]}
     with SRV_LOCK:
         lst = list(SERVERS)
@@ -2945,6 +2956,14 @@ def op_servers_overview(body):
     for s, r in res:
         out.append(dict(_summary(r), id=s["id"], name=s.get("name", ""), url=s["url"]))
     SRV_OV.update(ts=int(time.time()), servers=out)
+    try:
+        tmp = SRV_OV_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"ts": SRV_OV["ts"], "servers": out}, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, SRV_OV_PATH)
+    except Exception:
+        pass
     return {"servers": out}
 
 

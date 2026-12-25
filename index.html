@@ -1083,7 +1083,7 @@ async function renderServers(fresh){
   let latest="";try{latest=(await checkUpdate(!!fresh)).latest}catch(e){}
   const old=ov.filter(s=>s.ok&&latest&&vcmp(s.version,latest)<0);
   const cell=(v,cls)=>v?`<span class="tag ${cls}">${v}</span>`:'<span class="muted">0</span>';
-  m.innerHTML=`<div class="card"><h2>所有服务器${cachedAt?` <span class="muted" style="font-size:13px;font-weight:400"><span class="spin"></span> 先显示 ${Math.max(0,Math.round(Date.now()/1000-cachedAt))} 秒前的状态，正在刷新…</span>`:""}</h2>
+  m.innerHTML=`<div class="card"><h2>所有服务器${cachedAt?` <span class="muted" style="font-size:13px;font-weight:400"><span class="spin"></span> 先显示${(a=>a<120?a+" 秒":a<7200?Math.round(a/60)+" 分钟":Math.round(a/3600)+" 小时")(Math.max(0,Math.round(Date.now()/1000-cachedAt)))}前的状态，正在刷新…</span>`:""}</h2>
   <table><tr><th>服务器</th><th>地址</th><th>状态</th><th>线路</th><th>7 天内到期</th><th>已过期</th><th>落地不通</th><th></th></tr>
   ${ov.map(s=>`<tr><td><b>${esc(s.name)}</b>${s.id===state.srv?' <span class="tag ok">正在管理</span>':""}</td><td class="mono">${esc(s.public_host||s.url)}</td>
     <td>${s.ok?`<span class="tag ok">在线</span> <span class="muted" style="font-size:12px">v${esc(s.version||"?")}</span>${latest&&vcmp(s.version,latest)<0?` <button class="sm pri" data-up="${esc(s.id)}" data-nm="${esc(s.name)}">更新到 v${esc(latest)}</button>`:""}`:`<span class="tag bad" title="${esc(s.error)}">连不上</span><div class="sib" style="max-width:260px">${esc(s.error)}</div>`}</td>
